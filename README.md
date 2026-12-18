@@ -20,15 +20,23 @@ unhealthy. `plan` previews the selected domain without changing anything.
 
 The script picks a free loopback port, starts and enables a systemd service as
 the domain owner, and checks that this user's executable is the one listening.
-All domains use the shared `rust-forwarding` Nginx template. Each account and
+All domains use the shared `rust-forwarding-ws` Nginx template. Each account and
 domain gets its own upstream port file under the template's settings directory.
 Older per-domain templates created by earlier script versions are migrated
 when they match the generated template exactly, then removed if unused. The
 proxy health check retries while Hestia reloads. The previous unit and template
 are restored if a deploy step fails.
 
-If the Laravel CLI is missing, the script installs it with Laravel's official
-installer. When the deployed binary has no `APP_KEY`, the script runs its
+The template forwards WebSocket upgrade requests to the same application
+listener and keeps upgraded connections open. This supports WebSocket endpoints
+implemented by the deployed process. Laravel Rust's local Reverb server is a
+separate process and listener; this deployer does not start or supervise that
+service. An app using Reverb needs a separately managed Reverb endpoint (or a
+future Reverb service integration), plus its `reverb` Cargo feature and browser
+client configuration. The example TheBestRecruit app does not currently enable
+that feature or include Echo/Reverb client packages.
+
+When the deployed binary has no `APP_KEY`, the script runs its
 built-in `key:generate` command as the domain owner and restricts `.env` to
 owner-only permissions. Existing keys are preserved.
 
