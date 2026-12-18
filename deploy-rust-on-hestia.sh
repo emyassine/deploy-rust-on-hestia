@@ -489,7 +489,7 @@ main() {
                 if [[ $active_template == "$RUST_TEMPLATE" || $active_template == "forward-to-${domain//./_}" ]] &&
                     port=$(configured_port "$owner" "$domain") &&
                     systemctl is-active --quiet "hestia-rust-$owner-${domain//./_}.service" &&
-                    curl --noproxy '*' -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null &&
+                    curl --noproxy '*' -fsS --max-time 2 -o /dev/null -H "Host: $domain" "http://127.0.0.1:$port/" 2>/dev/null &&
                     probe_vhost "$domain" "$bind_ip" "$secure" 2>/dev/null; then
                     state='deployed'
                 fi
