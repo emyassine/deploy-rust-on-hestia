@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Keep the CLI output and the generated systemd unit on the same version.
-readonly SCRIPT_VERSION=0.1.0
+readonly SCRIPT_VERSION=0.2.0
+readonly RUST_TEMPLATE=rust-forwarding
 
 # The catalogue is shared, but upstream settings are stored separately per account and domain.
 fail() {
@@ -81,6 +82,35 @@ verify_listener() {
     [[ $binary == "$served/"* && -x $binary ]] || fail 'The running Rust binary is not under public_html_bin.'
     curl --noproxy '*' -fsS --max-time 5 -o /dev/null -H "Host: $domain" "http://127.0.0.1:$port/" ||
         fail 'The Rust app did not answer successfully. No Hestia changes made.'
+}
+
+ensure_laravel_cli() {
+    local cli="$HOME/.laravel/bin/laravel"
+    if command -v laravel >/dev/null 2>&1 || [[ -x $cli ]]; then return 0; fi
+    command -v curl >/dev/null || fail 'curl is required to install Laravel CLI.'
+    printf '%s\n' 'Laravel CLI is missing; installing it with the official installer.'
+    curl -fsSL https://laravel.com/install.sh | sh
+    [[ -x $cli ]] || fail 'Laravel CLI installation did not produce ~/.laravel/bin/laravel.'
+}
+
+ensure_app_key() {
+    local owner=$1 binary=$2 app_dir env_file
+    app_dir=${binary%/*}
+    env_file="$app_dir/.env"
+    if [[ ! -e $env_file && ! -L $env_file && $app_dir != *'/public_html_bin' ]]; then
+        ln -s ../../.env "$env_file"
+    fi
+    if [[ -f $env_file ]] && grep -qE '^APP_KEY=.+$' "$env_file"; then
+        chmod 0600 "$env_file"
+        chown "$owner:$owner" "$env_file"
+        return 0
+    fi
+    printf 'Generating APP_KEY for %s.\n' "$owner"
+    runuser -u "$owner" -- sh -c 'cd "$1" && APP_BASE_PATH="$1" "$2" key:generate' sh "$app_dir" "$binary" ||
+        fail 'Could not generate APP_KEY with the deployed application CLI.'
+    [[ -f $env_file ]] && grep -qE '^APP_KEY=.+$' "$env_file" || fail 'APP_KEY is still missing after key:generate.'
+    chmod 0600 "$env_file"
+    chown "$owner:$owner" "$env_file"
 }
 
 binary_for_domain() {
@@ -222,7 +252,7 @@ probe_vhost() {
 
 apply_template() (
     local owner=$1 domain=$2 template=$3 artifact=$4 binary=$4 port raw data proxy old ext templates http ssl
-    local settings destination temp service config update unit unit_path active=0 enabled=0 unit_saved=0 unit_changed=0 ready=0 secure bind_ip scheme
+    local settings destination temp service config update unit unit_path active=0 enabled=0 unit_saved=0 unit_changed=0 ready=0 probe_ready=0 secure bind_ip scheme attempt
     local changed=0 saved=0 committed=0 new_http=0 new_https=0
     (( EUID == 0 )) || fail 'Apply requires an administrative shell on the Hestia server.'
     [[ $HESTIA =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail 'Unsupported HESTIA path.'
@@ -252,7 +282,6 @@ apply_template() (
     else
         fail 'Unsupported Hestia web stack.'
     fi
-    [[ $old == default || $old == "$template" ]] || fail "Current template is $old; refusing to replace a custom template."
     [[ -d $templates && -f $templates/default.tpl ]] || fail 'Native Nginx templates not found.'
     nginx -t || fail 'The current Nginx configuration is not valid.'
     secure=$(jq -r '.SSL // "no"' <<<"$data")
@@ -264,7 +293,7 @@ apply_template() (
     unit_path="/etc/systemd/system/$unit"
     [[ ! -L $unit_path ]] || fail 'Refusing to replace a systemd symlink.'
     if [[ -e $unit_path ]]; then
-        grep -qxF '# Managed by deploy-rust-on-hestia.sh' "$unit_path" || fail 'A different service already uses this name.'
+        grep -qE '^# Managed by deploy-rust-on-hestia\.sh( v[0-9]+\.[0-9]+\.[0-9]+)?$' "$unit_path" || fail 'A different service already uses this name.'
         unit_saved=1
     fi
     if systemctl is-active --quiet "$unit"; then active=1; fi
@@ -278,6 +307,8 @@ apply_template() (
         binary=$(unpack_bundle "$owner" "$artifact") || fail 'Bundle extraction failed; no service or proxy was changed.'
     fi
     [[ $binary =~ ^/[a-zA-Z0-9_./-]+$ && -x $binary && ! -L $binary ]] || fail 'Invalid release executable.'
+    ensure_laravel_cli
+    ensure_app_key "$owner" "$binary"
 
     destination="$settings/$owner/$domain/upstream.conf"
     temp=$(mktemp -d)
@@ -327,6 +358,13 @@ apply_template() (
     # other account: only a matching account/domain include supplies a port.
     render_template "$http" '' "$settings" >"$temp/http"
     render_template "$ssl" ssl "$settings" >"$temp/https"
+    if [[ $old != default && $old != "$template" ]]; then
+        local legacy_template="forward-to-${domain//./_}"
+        [[ $old == "$legacy_template" && -f "$templates/$old.tpl" && -f "$templates/$old.stpl" ]] ||
+            fail "Current template is $old; refusing to replace a custom template."
+        cmp -s "$temp/http" "$templates/$old.tpl" && cmp -s "$temp/https" "$templates/$old.stpl" ||
+            fail "Legacy template $old differs from this deployer's template; refusing to replace it."
+    fi
     for config in "$templates/$template.tpl" "$templates/$template.stpl" "$destination"; do
         [[ ! -L $config ]] || { rm -rf -- "$temp"; fail 'Refusing to replace a symbolic link.'; }
     done
@@ -390,11 +428,34 @@ SYSTEMD
     "$HESTIA/bin/v-rebuild-web-domain" "$owner" "$domain" no
     nginx -t
     "$HESTIA/bin/$service" yes
-    probe_vhost "$domain" "$bind_ip" "$secure" || fail 'The domain probe failed after reload; rolling back.'
+    # Hestia may finish reloading its proxy after the template command returns.
+    for ((attempt = 0; attempt < 12; attempt++)); do
+        if probe_vhost "$domain" "$bind_ip" "$secure"; then
+            probe_ready=1
+            break
+        fi
+        sleep 1
+    done
+    (( probe_ready )) || fail 'The domain probe failed after reload; rolling back.'
     systemctl enable "$unit"
     committed=1
     printf 'Verified: %s://%s/ (Rust on 127.0.0.1:%s).\n' "$scheme" "$domain" "$port"
+    if [[ $old == "forward-to-${domain//./_}" && $old != "$template" ]] && ! template_in_use "$old"; then
+        rm -f -- "$templates/$old.tpl" "$templates/$old.stpl"
+    fi
 )
+
+template_in_use() {
+    local target=$1 users owner domains
+    users=$("$HESTIA/bin/v-list-users" json | jq -r 'keys[]') || return 0
+    while IFS= read -r owner; do
+        [[ $owner =~ ^[a-zA-Z0-9_-]+$ ]] || continue
+        domains=$("$HESTIA/bin/v-list-web-domains" "$owner" json) || return 0
+        jq -e --arg target "$target" 'to_entries | any(.[]; .value.PROXY == $target or .value.TPL == $target)' \
+            <<<"$domains" >/dev/null && return 0
+    done <<<"$users"
+    return 1
+}
 
 main() {
     [[ $# -le 1 ]] || fail 'Unexpected extra arguments.'
@@ -423,9 +484,9 @@ main() {
             [[ -d $dir && $(realpath -e -- "$dir") == "$dir" ]] || continue
             binary=$(latest_bundle "$dir") || binary=$(binary_for_domain "$dir") || binary=''
             state='not deployed'
-            if [[ $active_template == "forward-to-${domain//./_}" ]] || [[ -e "/etc/systemd/system/hestia-rust-$owner-${domain//./_}.service" ]]; then
+            if [[ $active_template == "$RUST_TEMPLATE" || $active_template == "forward-to-${domain//./_}" ]] || [[ -e "/etc/systemd/system/hestia-rust-$owner-${domain//./_}.service" ]]; then
                 state='unhealthy'
-                if [[ $active_template == "forward-to-${domain//./_}" ]] &&
+                if [[ $active_template == "$RUST_TEMPLATE" || $active_template == "forward-to-${domain//./_}" ]] &&
                     port=$(configured_port "$owner" "$domain") &&
                     systemctl is-active --quiet "hestia-rust-$owner-${domain//./_}.service" &&
                     curl --noproxy '*' -fsS --max-time 2 -o /dev/null "http://127.0.0.1:$port/" 2>/dev/null &&
@@ -454,7 +515,7 @@ main() {
     domain=${web_domains[i]}
     binary=${binaries[i]}
     [[ -n $binary ]] || fail 'Place a deployment archive or exactly one executable Linux binary in public_html_bin.'
-    local template="forward-to-${domain//./_}"
+    local template="$RUST_TEMPLATE"
     if [[ ${1:-apply} == apply ]]; then
         apply_template "$owner" "$domain" "$template" "$binary"
     else
